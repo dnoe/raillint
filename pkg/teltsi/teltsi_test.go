@@ -63,6 +63,40 @@ func TestXXEAndPHIFirewalls(t *testing.T) {
 	}
 }
 
+func TestInvalidAndNegativeMeasures(t *testing.T) {
+	cd1, _ := evn.ComputeCheckDigit("31804950001")
+	xmlIn := `<?xml version="1.0" encoding="UTF-8"?>
+<TrainCompositionMessage schemaVersion="4.0">
+  <MessageIdentifier>MSG-BAD-NUM</MessageIdentifier>
+  <TrainWeight>NaN</TrainWeight>
+  <TrainLength>-10</TrainLength>
+  <WagonData>
+    <WagonNumberFreight>31804950001` + string(cd1) + `</WagonNumberFreight>
+    <WagonWeight>abc</WagonWeight>
+    <WagonLengthDM>-500</WagonLengthDM>
+  </WagonData>
+</TrainCompositionMessage>`
+	doc, err := Parse([]byte(xmlIn))
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if doc.OK {
+		t.Fatalf("expected doc.OK == false on invalid/negative measures")
+	}
+	invalidCount, negCount := 0, 0
+	for _, f := range doc.Findings {
+		switch f.Code {
+		case "INVALID_NUMERIC_VALUE":
+			invalidCount++
+		case "NEGATIVE_MEASURE":
+			negCount++
+		}
+	}
+	if invalidCount != 2 || negCount != 2 {
+		t.Fatalf("expected 2 INVALID_NUMERIC_VALUE and 2 NEGATIVE_MEASURE findings, got invalid=%d neg=%d findings=%+v", invalidCount, negCount, doc.Findings)
+	}
+}
+
 func FuzzParseTELTSI(f *testing.F) {
 	f.Add([]byte(validTrainCompXML()))
 	f.Fuzz(func(t *testing.T, data []byte) {

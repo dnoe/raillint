@@ -19,7 +19,7 @@ import (
 	"github.com/dnoe/raillint/pkg/teltsi"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -81,11 +81,31 @@ Usage:
   raillint version`)
 }
 
+func readBounded(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, clm.MaxPayloadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > clm.MaxPayloadBytes {
+		return nil, clm.ErrOversized
+	}
+	return b, nil
+}
+
+func readBoundedFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBounded(f)
+}
+
 func readInput(paths []string, stdin io.Reader) ([]byte, error) {
 	if len(paths) == 0 || paths[0] == "-" {
-		return io.ReadAll(io.LimitReader(stdin, clm.MaxPayloadBytes+1))
+		return readBounded(stdin)
 	}
-	return os.ReadFile(paths[0])
+	return readBoundedFile(paths[0])
 }
 
 func writeJSON(w io.Writer, v any) {
@@ -182,7 +202,12 @@ func cmdAEI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	arg := fs.Arg(0)
-	if b, err := os.ReadFile(arg); err == nil {
+	if st, sErr := os.Stat(arg); sErr == nil && !st.IsDir() {
+		b, rErr := readBoundedFile(arg)
+		if rErr != nil {
+			writeJSON(stdout, map[string]any{"ok": false, "error": rErr.Error()})
+			return 1
+		}
 		rep, pErr := aei.ParseConsist(b)
 		if pErr != nil {
 			writeJSON(stdout, map[string]any{"ok": false, "error": pErr.Error()})
@@ -315,7 +340,7 @@ type rpcReq struct {
 
 func cmdMCP(stdin io.Reader, stdout io.Writer) int {
 	sc := bufio.NewScanner(stdin)
-	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
+	sc.Buffer(make([]byte, 0, 64<<10), 20<<20)
 	enc := json.NewEncoder(stdout)
 	enc.SetEscapeHTML(false)
 	for sc.Scan() {

@@ -85,16 +85,44 @@ func is4DigitCompany(s string) bool {
 	return true
 }
 
-func parseInt64Flexible(s string) int64 {
+func parseInt64Flexible(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0
+		return 0, nil
 	}
 	if idx := strings.IndexByte(s, '.'); idx >= 0 {
-		s = s[:idx]
+		frac := s[idx+1:]
+		if strings.IndexByte(frac, '.') >= 0 {
+			return 0, fmt.Errorf("multiple decimal points in %q", s)
+		}
+		for i := 0; i < len(frac); i++ {
+			if frac[i] < '0' || frac[i] > '9' {
+				return 0, fmt.Errorf("non-digit fractional character in %q", s)
+			}
+		}
+		intPart := s[:idx]
+		if intPart == "" || intPart == "-" || intPart == "+" {
+			if frac == "" {
+				return 0, fmt.Errorf("invalid numeric value %q", s)
+			}
+			intPart += "0"
+		}
+		return strconv.ParseInt(intPart, 10, 64)
 	}
-	v, _ := strconv.ParseInt(s, 10, 64)
-	return v
+	return strconv.ParseInt(s, 10, 64)
+}
+
+func parseMeasure(doc *Document, field, val string, mult int64) int64 {
+	v, err := parseInt64Flexible(val)
+	if err != nil {
+		doc.addFinding("error", "INVALID_NUMERIC_VALUE", field, fmt.Sprintf("invalid numeric value %q", val))
+		return 0
+	}
+	if v < 0 {
+		doc.addFinding("error", "NEGATIVE_MEASURE", field, fmt.Sprintf("negative value %q not allowed", val))
+		return 0
+	}
+	return v * mult
 }
 
 // Parse runs byte-0 XXE and PHI firewalls, parses supported EU TEL TSI / TAF TSI XML messages,
@@ -205,11 +233,11 @@ func Parse(raw []byte) (Document, error) {
 						doc.PlannedArrivalUTC = val
 					}
 				case "TrainWeight", "TotalWeightKG":
-					doc.ReportedTotalWeightKG = parseInt64Flexible(val)
+					doc.ReportedTotalWeightKG = parseMeasure(&doc, name, val, 1)
 				case "TrainLength", "TotalLengthDM":
-					doc.ReportedTotalLengthDM = parseInt64Flexible(val)
+					doc.ReportedTotalLengthDM = parseMeasure(&doc, name, val, 1)
 				case "TrainLengthM":
-					doc.ReportedTotalLengthDM = parseInt64Flexible(val) * 10
+					doc.ReportedTotalLengthDM = parseMeasure(&doc, name, val, 10)
 				case "Consignor", "ConsignorName":
 					if doc.ConsignorName == "" {
 						doc.ConsignorName = val
@@ -241,15 +269,15 @@ func Parse(raw []byte) (Document, error) {
 					}
 				case "WagonWeight", "TotalWeight", "GrossWeightKG":
 					if curWagon != nil {
-						curWagon.WeightKG = parseInt64Flexible(val)
+						curWagon.WeightKG = parseMeasure(&doc, name, val, 1)
 					}
 				case "WagonLengthDM", "LengthDM":
 					if curWagon != nil {
-						curWagon.LengthDM = parseInt64Flexible(val)
+						curWagon.LengthDM = parseMeasure(&doc, name, val, 1)
 					}
 				case "WagonLengthM":
 					if curWagon != nil {
-						curWagon.LengthDM = parseInt64Flexible(val) * 10
+						curWagon.LengthDM = parseMeasure(&doc, name, val, 10)
 					}
 				case "UNNumber", "RIDUNNumber":
 					if curWagon != nil {
