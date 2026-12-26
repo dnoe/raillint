@@ -1,0 +1,14 @@
+name: raillint
+description: Validate CLM, AAR S-918 AEI, UIC EVN, Rail X12, and EU Telematics TSI XML in CI
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version: "1.25"
+    - shell: bash
+      run: go run github.com/dnoe/raillint/cmd/raillint@v0.1.0 check "${{ inputs.path }}"
+inputs:
+  path:
+    description: File path to validate
+    required: true

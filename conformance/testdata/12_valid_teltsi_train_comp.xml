@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TrainCompositionMessage schemaVersion="4.0">
+  <MessageIdentifier>MSG-2026-1001</MessageIdentifier>
+  <MessageDateTime>2026-04-10T09:00:00Z</MessageDateTime>
+  <Sender>2180</Sender>
+  <Recipient>2187</Recipient>
+  <TrainOperationalIdentification><Core>TR45012</Core></TrainOperationalIdentification>
+  <OriginLocation>DEHAM</OriginLocation>
+  <DestinationLocation>FRPAR</DestinationLocation>
+  <TrainWeight>60000</TrainWeight>
+  <TrainLength>180</TrainLength>
+  <WagonData>
+    <WagonNumberFreight>318049500016</WagonNumberFreight>
+    <WagonWeight>60000</WagonWeight>
+    <WagonLengthDM>180</WagonLengthDM>
+  </WagonData>
+</TrainCompositionMessage>
