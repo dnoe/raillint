@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.dnoe/raillint",
-  "description": "Offline transatlantic freight rail validator and MCP server (CLM, AAR S-918 AEI, UIC EVN, Rail X12, EU TEL TSI XML)",
+  "description": "Freight rail validator & MCP server (CLM, AAR S-918 AEI, UIC EVN, X12, EU TEL TSI).",
   "version": "0.1.0",
   "repository": {
     "url": "https://github.com/dnoe/raillint",
@@ -14,6 +14,12 @@
       "transport": {
         "type": "stdio"
       }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://railhook.dev/mcp"
     }
   ]
 }
