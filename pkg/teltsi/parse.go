@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dnoe/raillint/pkg/evn"
 )
+
+const maxTextBufBytes = 64 << 10
 
 // Finding describes a validation or compliance issue.
 type Finding struct {
@@ -85,74 +88,169 @@ func is4DigitCompany(s string) bool {
 	return true
 }
 
-func parseInt64Flexible(s string) (int64, error) {
-	s = strings.TrimSpace(s)
+func isAllDigitsASCII(s string) bool {
 	if s == "" {
-		return 0, nil
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMeasureScaled(val string, mult int64) (int64, bool, error) {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0, false, nil
+	}
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, false, fmt.Errorf("invalid numeric value %q", val)
 	}
 	if idx := strings.IndexByte(s, '.'); idx >= 0 {
-		frac := s[idx+1:]
-		if strings.IndexByte(frac, '.') >= 0 {
-			return 0, fmt.Errorf("multiple decimal points in %q", s)
-		}
-		for i := 0; i < len(frac); i++ {
-			if frac[i] < '0' || frac[i] > '9' {
-				return 0, fmt.Errorf("non-digit fractional character in %q", s)
-			}
-		}
 		intPart := s[:idx]
-		if intPart == "" || intPart == "-" || intPart == "+" {
-			if frac == "" {
-				return 0, fmt.Errorf("invalid numeric value %q", s)
-			}
-			intPart += "0"
+		frac := s[idx+1:]
+		if strings.IndexByte(frac, '.') >= 0 || (intPart == "" && frac == "") {
+			return 0, false, fmt.Errorf("invalid decimal value %q", val)
 		}
-		return strconv.ParseInt(intPart, 10, 64)
+		if intPart != "" && !isAllDigitsASCII(intPart) {
+			return 0, false, fmt.Errorf("invalid numeric value %q", val)
+		}
+		if frac != "" && !isAllDigitsASCII(frac) {
+			return 0, false, fmt.Errorf("invalid numeric value %q", val)
+		}
+		var whole int64
+		if intPart != "" {
+			w, err := strconv.ParseInt(intPart, 10, 64)
+			if err != nil {
+				return 0, false, fmt.Errorf("numeric overflow in %q", val)
+			}
+			whole = w
+		}
+		fracTrim := strings.TrimRight(frac, "0")
+		if mult == 10 {
+			// Meters -> decimeters supports up to 1 non-zero fractional digit exactly.
+			if len(fracTrim) > 1 {
+				return 0, false, fmt.Errorf("excess fractional precision in %q", val)
+			}
+			if neg {
+				return 0, true, nil
+			}
+			if whole > (math.MaxInt64-9)/10 {
+				return 0, false, fmt.Errorf("numeric overflow in %q", val)
+			}
+			var tenths int64
+			if len(fracTrim) == 1 {
+				tenths = int64(fracTrim[0] - '0')
+			}
+			return whole*10 + tenths, false, nil
+		}
+		if fracTrim != "" && !neg {
+			return 0, false, fmt.Errorf("non-integer measure %q", val)
+		}
+		if neg {
+			return 0, true, nil
+		}
+		if mult > 1 && whole > math.MaxInt64/mult {
+			return 0, false, fmt.Errorf("numeric overflow in %q", val)
+		}
+		return whole * mult, false, nil
 	}
-	return strconv.ParseInt(s, 10, 64)
+	if !isAllDigitsASCII(s) {
+		return 0, false, fmt.Errorf("invalid numeric value %q", val)
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("numeric overflow in %q", val)
+	}
+	if neg {
+		return 0, true, nil
+	}
+	if mult > 1 && v > math.MaxInt64/mult {
+		return 0, false, fmt.Errorf("numeric overflow in %q", val)
+	}
+	return v * mult, false, nil
 }
 
 func parseMeasure(doc *Document, field, val string, mult int64) int64 {
-	v, err := parseInt64Flexible(val)
+	v, neg, err := parseMeasureScaled(val, mult)
 	if err != nil {
-		doc.addFinding("error", "INVALID_NUMERIC_VALUE", field, fmt.Sprintf("invalid numeric value %q", val))
+		code := "INVALID_NUMERIC_VALUE"
+		if strings.Contains(err.Error(), "overflow") {
+			code = "NUMERIC_OVERFLOW"
+		}
+		doc.addFinding("error", code, field, err.Error())
 		return 0
 	}
-	if v < 0 {
+	if neg {
 		doc.addFinding("error", "NEGATIVE_MEASURE", field, fmt.Sprintf("negative value %q not allowed", val))
 		return 0
 	}
-	return v * mult
+	return v
 }
 
-// Parse runs byte-0 XXE and PHI firewalls, parses supported EU TEL TSI / TAF TSI XML messages,
-// and validates EVNs, ERA company codes, weights, lengths, and chronology.
-func Parse(raw []byte) (Document, error) {
-	if err := EnforceNonPHI(raw); err != nil {
-		return Document{}, err
+func parseDateTime(s string) (t time.Time, naive bool, ok bool) {
+	if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return parsed, false, true
 	}
-	root, err := InspectProlog(raw)
+	if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+		return parsed, false, true
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04:05.999999999"} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed, true, true
+		}
+	}
+	return time.Time{}, false, false
+}
+
+var knownMessages = map[string]bool{
+	"TrainCompositionMessage":     true,
+	"PathDetailsMessage":          true,
+	"WagonDepartureNotice":        true,
+	"WagonArrivalNotice":          true,
+	"TrainRunningForecastMessage": true,
+	"ConsignmentOrderMessage":     true,
+}
+
+// Parse runs byte-0 XXE and PHI firewalls, parses supported EU TEL TSI / TAF TSI XML messages
+// in a single streaming XML pass, and validates EVNs, ERA company codes, weights, lengths, and chronology.
+func Parse(raw []byte) (Document, error) {
+	return parseInternal(raw, false)
+}
+
+// ParsePrechecked is like Parse for callers that already ran EnforceNonPHI on raw.
+func ParsePrechecked(raw []byte) (Document, error) {
+	return parseInternal(raw, true)
+}
+
+func parseInternal(raw []byte, skipPHI bool) (Document, error) {
+	if !skipPHI {
+		if err := EnforceNonPHI(raw); err != nil {
+			return Document{}, err
+		}
+	}
+	trimmed, err := precheckBytes(raw)
 	if err != nil {
 		return Document{}, err
 	}
 
-	known := map[string]bool{
-		"TrainCompositionMessage":     true,
-		"PathDetailsMessage":          true,
-		"WagonDepartureNotice":        true,
-		"WagonArrivalNotice":          true,
-		"TrainRunningForecastMessage": true,
-		"ConsignmentOrderMessage":     true,
-	}
-	if !known[root] {
-		return Document{}, fmt.Errorf("%w: %q", ErrUnknownMessage, root)
-	}
-
-	doc := Document{MessageType: root}
-	dec := xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})))
+	doc := Document{}
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	dec.Strict = true
 	var stack []string
 	var curWagon *Wagon
 	var textBuf strings.Builder
+	root := ""
+	tokens := 0
 
 	inAncestor := func(name string) bool {
 		for _, s := range stack {
@@ -169,16 +267,37 @@ func Parse(raw []byte) (Document, error) {
 			break
 		}
 		if err != nil {
-			return Document{}, fmt.Errorf("XML decode error: %w", err)
+			return Document{}, fmt.Errorf("XML syntax error: %w", err)
+		}
+		tokens++
+		if tokens > MaxXMLTokens {
+			return Document{}, ErrTooComplex
 		}
 		switch t := tok.(type) {
+		case xml.Directive:
+			if containsFoldASCII(t, needleDocWord) || containsFoldASCII(t, needleEntWord) {
+				return Document{}, ErrXXEForbidden
+			}
 		case xml.StartElement:
+			if len(t.Attr) > MaxXMLAttrs {
+				return Document{}, ErrTooComplex
+			}
 			name := t.Name.Local
+			if root == "" {
+				root = name
+				doc.MessageType = root
+			}
 			stack = append(stack, name)
+			if len(stack) > MaxNestingDepth {
+				return Document{}, ErrDeepNesting
+			}
 			textBuf.Reset()
-			for _, a := range t.Attr {
-				if strings.EqualFold(a.Name.Local, "schemaVersion") || strings.EqualFold(a.Name.Local, "version") {
-					doc.SchemaVersion = a.Value
+			// Only capture schemaVersion/version from the root element.
+			if len(stack) == 1 {
+				for _, a := range t.Attr {
+					if strings.EqualFold(a.Name.Local, "schemaVersion") || strings.EqualFold(a.Name.Local, "version") {
+						doc.SchemaVersion = a.Value
+					}
 				}
 			}
 			if name == "WagonData" || name == "Wagon" {
@@ -186,7 +305,14 @@ func Parse(raw []byte) (Document, error) {
 				curWagon = &doc.Wagons[len(doc.Wagons)-1]
 			}
 		case xml.CharData:
-			textBuf.Write(t)
+			if textBuf.Len() < maxTextBufBytes {
+				remain := maxTextBufBytes - textBuf.Len()
+				if len(t) > remain {
+					textBuf.Write(t[:remain])
+				} else {
+					textBuf.Write(t)
+				}
+			}
 		case xml.EndElement:
 			name := t.Name.Local
 			val := strings.TrimSpace(textBuf.String())
@@ -255,7 +381,7 @@ func Parse(raw []byte) (Document, error) {
 				case "UniqueIdentificationLink", "UIL":
 					doc.UIL = val
 				case "WagonNumberFreight", "EVN":
-					if curWagon == nil {
+					if curWagon == nil || curWagon.EVN != "" {
 						doc.Wagons = append(doc.Wagons, Wagon{Position: len(doc.Wagons) + 1})
 						curWagon = &doc.Wagons[len(doc.Wagons)-1]
 					}
@@ -294,6 +420,12 @@ func Parse(raw []byte) (Document, error) {
 			textBuf.Reset()
 		}
 	}
+	if root == "" || !knownMessages[root] {
+		if root == "" {
+			return Document{}, ErrUnknownMessage
+		}
+		return Document{}, fmt.Errorf("%w: %q", ErrUnknownMessage, root)
+	}
 
 	// Reconcile totals
 	for _, w := range doc.Wagons {
@@ -312,10 +444,28 @@ func Parse(raw []byte) (Document, error) {
 	if doc.RecipientID != "" && !is4DigitCompany(doc.RecipientID) {
 		doc.addFinding("warning", "NON_ERA_RECIPIENT_CODE", "Recipient", fmt.Sprintf("recipient %q is not a 4-digit ERA company code", doc.RecipientID))
 	}
+	if doc.MessageDateTime != "" {
+		_, naive, ok := parseDateTime(doc.MessageDateTime)
+		if !ok {
+			doc.addFinding("warning", "INVALID_DATETIME", "MessageDateTime", fmt.Sprintf("invalid xs:dateTime %q", doc.MessageDateTime))
+		} else if naive {
+			doc.addFinding("warning", "NAIVE_DATETIME", "MessageDateTime", fmt.Sprintf("MessageDateTime %q omits timezone offset", doc.MessageDateTime))
+		}
+	}
 	if doc.PlannedDepartureUTC != "" && doc.PlannedArrivalUTC != "" {
-		dep, e1 := time.Parse(time.RFC3339, doc.PlannedDepartureUTC)
-		arr, e2 := time.Parse(time.RFC3339, doc.PlannedArrivalUTC)
-		if e1 == nil && e2 == nil && arr.Before(dep) {
+		dep, depNaive, ok1 := parseDateTime(doc.PlannedDepartureUTC)
+		arr, arrNaive, ok2 := parseDateTime(doc.PlannedArrivalUTC)
+		if !ok1 {
+			doc.addFinding("warning", "INVALID_DATETIME", "PlannedDepartureDateTime", fmt.Sprintf("invalid xs:dateTime %q", doc.PlannedDepartureUTC))
+		} else if depNaive {
+			doc.addFinding("warning", "NAIVE_DATETIME", "PlannedDepartureDateTime", fmt.Sprintf("PlannedDepartureDateTime %q omits timezone offset", doc.PlannedDepartureUTC))
+		}
+		if !ok2 {
+			doc.addFinding("warning", "INVALID_DATETIME", "PlannedArrivalDateTime", fmt.Sprintf("invalid xs:dateTime %q", doc.PlannedArrivalUTC))
+		} else if arrNaive {
+			doc.addFinding("warning", "NAIVE_DATETIME", "PlannedArrivalDateTime", fmt.Sprintf("PlannedArrivalDateTime %q omits timezone offset", doc.PlannedArrivalUTC))
+		}
+		if ok1 && ok2 && depNaive == arrNaive && arr.Before(dep) {
 			doc.addFinding("error", "CHRONOLOGY_VIOLATION", "PlannedArrivalDateTime", "planned arrival precedes planned departure")
 		}
 	}

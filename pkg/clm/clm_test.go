@@ -87,6 +87,35 @@ func TestStaleConstructivePlacement(t *testing.T) {
 	}
 }
 
+func TestMultiCycleZeroRateAndEmptyNotRelease(t *testing.T) {
+	// Cycle 1: Y 04-01 08:00 -> E (empty movement, must NOT close!) -> R 04-04 08:00 (3d = 4320m -> 1d billable)
+	// Cycle 2: Y 04-10 08:00 -> R 04-13 08:00 (3d = 4320m -> 1d billable)
+	// Transit gap (04-04 -> 04-10) must NOT be billed!
+	raw := "BBNSF742108YL2604010800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n" +
+		"BBNSF742108EE2604020800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n" +
+		"BBNSF742108RE2604040800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n" +
+		"BBNSF742108YL2604100800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n" +
+		"BBNSF742108RE2604130800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n"
+	batch, err := Parse([]byte(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	tl := AnalyzeTimeline(batch.Records, DemurrageOptions{FreeTimeMinutes: 2880, DailyRateCents: 7500})
+	item := tl.Timelines[0]
+	if len(item.Cycles) != 2 || item.DwellMinutes != 8640 || item.BillableDays != 2 || item.EstimatedDemurrageCents != 15000 {
+		t.Fatalf("unexpected multi-cycle demurrage: %+v", item)
+	}
+	// Explicit DailyRateCents: 0 must stay 0 (not overridden to 7500)
+	tlZero := AnalyzeTimeline(batch.Records, DemurrageOptions{FreeTimeMinutes: 2880, DailyRateCents: 0})
+	if tlZero.DailyRateCents != 0 || tlZero.TotalDemurrageCents != 0 {
+		t.Fatalf("expected zero demurrage rate honored, got %+v", tlZero)
+	}
+	// Summer DST: April 10 is CDT (UTC-5), so 08:00 CDT = 13:00Z
+	if batch.Records[3].TimestampUTC != "2026-04-10T13:00:00Z" {
+		t.Fatalf("expected CDT DST UTC-5 (13:00Z), got %s", batch.Records[3].TimestampUTC)
+	}
+}
+
 func FuzzParseCLM(f *testing.F) {
 	f.Add([]byte("BBNSF742108YL2604010800CCHICAGO  IL380000BNSFQLACHICHG   CHICAGO  IL380000      \n"))
 	f.Add([]byte("UP  001234AE2601010000U"))

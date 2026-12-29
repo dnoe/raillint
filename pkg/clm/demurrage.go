@@ -2,6 +2,7 @@ package clm
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -10,27 +11,43 @@ type DemurrageOptions struct {
 	FreeTimeMinutes    int64 `json:"free_time_minutes"`     // default 2880 (48h)
 	DailyRateCents     int64 `json:"daily_rate_cents"`      // default 7500 ($75.00/day)
 	StaleCPThresholdMn int64 `json:"stale_cp_threshold_mn"` // default 4320 (72h)
+	ExcludeBadOrder    bool  `json:"exclude_bad_order,omitempty"`
+	NoDefaults         bool  `json:"-"`
 	NowUTC             time.Time
+}
+
+// DemurrageCycle tracks a single placement-to-release demurrage cycle for a railcar.
+type DemurrageCycle struct {
+	ConstructivePlacedAtUTC string `json:"constructive_placed_at_utc,omitempty"`
+	ActualPlacedAtUTC       string `json:"actual_placed_at_utc,omitempty"`
+	ReleasedAtUTC           string `json:"released_at_utc,omitempty"`
+	DwellMinutes            int64  `json:"dwell_minutes"`
+	BadOrderPausedMinutes   int64  `json:"bad_order_paused_minutes,omitempty"`
+	ChargeableMinutes       int64  `json:"chargeable_minutes"`
+	BillableDays            int64  `json:"billable_days"`
+	EstimatedDemurrageCents int64  `json:"estimated_demurrage_cents"`
 }
 
 // EquipmentTimeline summarizes sighting chronology, holds, and demurrage exposure for one car.
 type EquipmentTimeline struct {
-	EquipmentID             string   `json:"equipment_id"`
-	EventCount              int      `json:"event_count"`
-	FirstSeenUTC            string   `json:"first_seen_utc"`
-	LastSeenUTC             string   `json:"last_seen_utc"`
-	LastSightingCode        string   `json:"last_sighting_code"`
-	ConstructivePlacedAtUTC string   `json:"constructive_placed_at_utc,omitempty"`
-	ActualPlacedAtUTC       string   `json:"actual_placed_at_utc,omitempty"`
-	ReleasedAtUTC           string   `json:"released_at_utc,omitempty"`
-	DwellMinutes            int64    `json:"dwell_minutes"`
-	FreeTimeMinutes         int64    `json:"free_time_minutes"`
-	ChargeableMinutes       int64    `json:"chargeable_minutes"`
-	BillableDays            int64    `json:"billable_days"`
-	EstimatedDemurrageCents int64    `json:"estimated_demurrage_cents"`
-	BadOrderActive          bool     `json:"bad_order_active"`
-	NoBillHoldActive        bool     `json:"no_bill_hold_active"`
-	Flags                   []string `json:"flags,omitempty"`
+	EquipmentID             string           `json:"equipment_id"`
+	EventCount              int              `json:"event_count"`
+	FirstSeenUTC            string           `json:"first_seen_utc"`
+	LastSeenUTC             string           `json:"last_seen_utc"`
+	LastSightingCode        string           `json:"last_sighting_code"`
+	ConstructivePlacedAtUTC string           `json:"constructive_placed_at_utc,omitempty"`
+	ActualPlacedAtUTC       string           `json:"actual_placed_at_utc,omitempty"`
+	ReleasedAtUTC           string           `json:"released_at_utc,omitempty"`
+	DwellMinutes            int64            `json:"dwell_minutes"`
+	BadOrderPausedMinutes   int64            `json:"bad_order_paused_minutes,omitempty"`
+	FreeTimeMinutes         int64            `json:"free_time_minutes"`
+	ChargeableMinutes       int64            `json:"chargeable_minutes"`
+	BillableDays            int64            `json:"billable_days"`
+	EstimatedDemurrageCents int64            `json:"estimated_demurrage_cents"`
+	BadOrderActive          bool             `json:"bad_order_active"`
+	NoBillHoldActive        bool             `json:"no_bill_hold_active"`
+	Cycles                  []DemurrageCycle `json:"cycles,omitempty"`
+	Flags                   []string         `json:"flags,omitempty"`
 }
 
 // TimelineReport aggregates demurrage exposure and alerts across a CLM batch.
@@ -46,21 +63,25 @@ type TimelineReport struct {
 	Timelines           []EquipmentTimeline `json:"timelines"`
 }
 
-// AnalyzeTimeline computes deterministic demurrage clocks and exception alerts.
+// AnalyzeTimeline computes deterministic demurrage clocks per placement cycle and exception alerts.
 func AnalyzeTimeline(records []Record, opts DemurrageOptions) TimelineReport {
 	freeMin := opts.FreeTimeMinutes
-	if freeMin <= 0 {
-		freeMin = 2880 // 48 hours
-	}
 	rateCents := opts.DailyRateCents
-	if rateCents < 0 {
-		rateCents = 0
-	} else if rateCents == 0 {
-		rateCents = 7500 // $75/day default
-	}
 	staleCP := opts.StaleCPThresholdMn
-	if staleCP <= 0 {
+	if !opts.NoDefaults && freeMin == 0 && rateCents == 0 && staleCP == 0 {
+		freeMin = 2880 // 48 hours
+		rateCents = 7500
 		staleCP = 4320 // 72 hours
+	} else {
+		if freeMin < 0 {
+			freeMin = 0
+		}
+		if rateCents < 0 {
+			rateCents = 0
+		}
+		if staleCP <= 0 {
+			staleCP = 4320
+		}
 	}
 
 	type stamped struct {
@@ -123,11 +144,70 @@ func AnalyzeTimeline(records []Record, opts DemurrageOptions) TimelineReport {
 		}
 
 		seenKey := make(map[string]bool)
-		var cpTime, apTime, relTime time.Time
-		hasCP, hasAP, hasRel := false, false, false
+		var cpTime, apTime, relTime, boStart time.Time
+		var boPausedMin int64
+		hasCP, hasAP, hasRel, boInCycle := false, false, false, false
+
+		finalizeCycle := func(endTime time.Time, released bool) {
+			clockStart := time.Time{}
+			if hasCP {
+				clockStart = cpTime
+			} else if hasAP {
+				clockStart = apTime
+			}
+			if clockStart.IsZero() {
+				return
+			}
+			paused := boPausedMin
+			if boInCycle && endTime.After(boStart) {
+				paused += int64(endTime.Sub(boStart) / time.Minute)
+			}
+			dwell := int64(0)
+			if endTime.After(clockStart) {
+				dwell = int64(endTime.Sub(clockStart) / time.Minute)
+			}
+			if paused > dwell {
+				paused = dwell
+			}
+			if hasCP && !hasAP && !released && dwell >= staleCP {
+				addFlag("STALE_CONSTRUCTIVE_PLACEMENT")
+			}
+			effDwell := dwell
+			if opts.ExcludeBadOrder {
+				effDwell = dwell - paused
+				if effDwell < 0 {
+					effDwell = 0
+				}
+			}
+			cyc := DemurrageCycle{
+				DwellMinutes:          dwell,
+				BadOrderPausedMinutes: paused,
+			}
+			if hasCP {
+				cyc.ConstructivePlacedAtUTC = cpTime.Format(time.RFC3339)
+			}
+			if hasAP {
+				cyc.ActualPlacedAtUTC = apTime.Format(time.RFC3339)
+			}
+			if released {
+				cyc.ReleasedAtUTC = endTime.Format(time.RFC3339)
+			}
+			if effDwell > freeMin {
+				cyc.ChargeableMinutes = effDwell - freeMin
+				cyc.BillableDays = (cyc.ChargeableMinutes + 1439) / 1440
+				cyc.EstimatedDemurrageCents = cyc.BillableDays * rateCents
+			}
+			tl.Cycles = append(tl.Cycles, cyc)
+			tl.DwellMinutes += cyc.DwellMinutes
+			tl.BadOrderPausedMinutes += cyc.BadOrderPausedMinutes
+			tl.ChargeableMinutes += cyc.ChargeableMinutes
+			tl.BillableDays += cyc.BillableDays
+			tl.EstimatedDemurrageCents += cyc.EstimatedDemurrageCents
+			rep.TotalDemurrageCents += cyc.EstimatedDemurrageCents
+		}
 
 		for _, it := range items {
-			dk := it.rec.SightingCode + "|" + it.rec.TimestampUTC + "|" + it.rec.SPLC
+			dk := it.rec.SightingCode + "|" + it.rec.TimestampUTC + "|" + it.rec.SPLC + "|" + strings.ToUpper(it.rec.LoadStatus) + "|" + strings.ToUpper(it.rec.City)
 			if seenKey[dk] {
 				addFlag("DUPLICATE_SIGHTING")
 				rep.DuplicateCount++
@@ -141,23 +221,48 @@ func AnalyzeTimeline(records []Record, opts DemurrageOptions) TimelineReport {
 					cpTime = it.ts
 					hasCP = true
 					tl.ConstructivePlacedAtUTC = it.ts.Format(time.RFC3339)
+					if tl.BadOrderActive && !boInCycle {
+						boStart = it.ts
+						boInCycle = true
+					}
 				}
 			case "Z", "X": // Actual Placement
 				if !hasAP {
 					apTime = it.ts
 					hasAP = true
 					tl.ActualPlacedAtUTC = it.ts.Format(time.RFC3339)
+					if tl.BadOrderActive && !boInCycle {
+						boStart = it.ts
+						boInCycle = true
+					}
 				}
-			case "R", "W", "P", "E", "U": // Release
+			case "R", "W", "P", "U": // Actual release (excludes E empty in-transit movement)
 				if hasCP || hasAP {
 					relTime = it.ts
 					hasRel = true
 					tl.ReleasedAtUTC = it.ts.Format(time.RFC3339)
+					finalizeCycle(relTime, true)
+					cpTime, apTime, relTime, boStart = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+					hasCP, hasAP, hasRel, boInCycle = false, false, false, false
+					boPausedMin = 0
 				}
 			case "B": // Bad order
-				tl.BadOrderActive = true
+				if !tl.BadOrderActive {
+					tl.BadOrderActive = true
+					if hasCP || hasAP {
+						boStart = it.ts
+						boInCycle = true
+					}
+				}
 			case "F": // Released from bad order
-				tl.BadOrderActive = false
+				if tl.BadOrderActive {
+					tl.BadOrderActive = false
+					if boInCycle && it.ts.After(boStart) {
+						boPausedMin += int64(it.ts.Sub(boStart) / time.Minute)
+					}
+					boInCycle = false
+					boStart = time.Time{}
+				}
 			case "N": // No-bill hold
 				tl.NoBillHoldActive = true
 			case "L":
@@ -176,33 +281,15 @@ func AnalyzeTimeline(records []Record, opts DemurrageOptions) TimelineReport {
 			rep.NoBillHoldCount++
 		}
 
-		clockStart := time.Time{}
-		if hasCP {
-			clockStart = cpTime
-		} else if hasAP {
-			clockStart = apTime
-		}
-		if !clockStart.IsZero() {
+		// Close any open final placement cycle.
+		if (hasCP || hasAP) && !hasRel {
 			clockEnd := items[len(items)-1].ts
-			if hasRel {
-				clockEnd = relTime
-			} else if !opts.NowUTC.IsZero() && opts.NowUTC.After(clockEnd) {
+			if !opts.NowUTC.IsZero() && opts.NowUTC.After(clockEnd) {
 				clockEnd = opts.NowUTC.UTC()
 			}
-			if clockEnd.After(clockStart) {
-				tl.DwellMinutes = int64(clockEnd.Sub(clockStart) / time.Minute)
-			}
-			if hasCP && !hasAP && !hasRel && tl.DwellMinutes >= staleCP {
-				addFlag("STALE_CONSTRUCTIVE_PLACEMENT")
-			}
-			if tl.DwellMinutes > freeMin {
-				tl.ChargeableMinutes = tl.DwellMinutes - freeMin
-				// Ceiling division to whole billable days (1440 min/day)
-				tl.BillableDays = (tl.ChargeableMinutes + 1439) / 1440
-				tl.EstimatedDemurrageCents = tl.BillableDays * rateCents
-				rep.TotalDemurrageCents += tl.EstimatedDemurrageCents
-			}
+			finalizeCycle(clockEnd, false)
 		}
+
 		rep.Timelines = append(rep.Timelines, tl)
 	}
 	rep.EquipmentCount = len(rep.Timelines)

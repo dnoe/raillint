@@ -94,10 +94,11 @@ func Inspect(raw []byte, opts InspectOptions) (InspectionReport, error) {
 
 	switch format {
 	case "tel_tsi_xml":
-		doc, err := teltsi.Parse(raw)
+		doc, err := teltsi.ParsePrechecked(raw)
 		if err != nil {
 			if errors.Is(err, teltsi.ErrXXEForbidden) || errors.Is(err, teltsi.ErrPHIProhibited) ||
-				errors.Is(err, teltsi.ErrDeepNesting) || errors.Is(err, teltsi.ErrOversized) {
+				errors.Is(err, teltsi.ErrDeepNesting) || errors.Is(err, teltsi.ErrOversized) ||
+				errors.Is(err, teltsi.ErrTooComplex) {
 				return InspectionReport{}, err
 			}
 			rep.Error = err.Error()

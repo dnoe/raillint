@@ -3,11 +3,28 @@
 package redact
 
 import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
 
-var xmlTagRe = regexp.MustCompile(`(?i)<(Consignor|ConsignorName|Consignee|ConsigneeName|FreightCharge|RateAmount)([^>]*)>([^<]*)</([^>]+)>`)
+var xmlTagFallbackRe = regexp.MustCompile(`(?i)<((?:[A-Za-z0-9_-]+:)?(?:Consignor|ConsignorName|Consignee|ConsigneeName|FreightCharge|RateAmount|ConsignmentOrderNumber|ECNNumber|Sender|Recipient))([^>]*)>([^<]*)</([^>]+)>`)
+
+var sensitiveXMLElems = map[string]bool{
+	"consignor":              true,
+	"consignorname":          true,
+	"consignee":              true,
+	"consigneename":          true,
+	"freightcharge":          true,
+	"rateamount":             true,
+	"consignmentordernumber": true,
+	"ecnnumber":              true,
+	"sender":                 true,
+	"recipient":              true,
+}
 
 func maskPreserve(s string) string {
 	b := []byte(s)
@@ -24,6 +41,74 @@ func maskPreserveBytes(b []byte) {
 			b[i] = '9'
 		}
 	}
+}
+
+// maskCharDataBytes masks alphanumeric characters inside an XML text slice while
+// keeping <![CDATA[ and ]]> delimiters intact.
+func maskCharDataBytes(buf []byte) {
+	i := 0
+	for i < len(buf) {
+		if idx := bytes.Index(buf[i:], []byte("<![CDATA[")); idx >= 0 {
+			maskPreserveBytes(buf[i : i+idx])
+			cdataStart := i + idx + len("<![CDATA[")
+			endRel := bytes.Index(buf[cdataStart:], []byte("]]>"))
+			if endRel < 0 {
+				maskPreserveBytes(buf[cdataStart:])
+				return
+			}
+			maskPreserveBytes(buf[cdataStart : cdataStart+endRel])
+			i = cdataStart + endRel + len("]]>")
+			continue
+		}
+		maskPreserveBytes(buf[i:])
+		return
+	}
+}
+
+func redactXML(s string) string {
+	buf := []byte(s)
+	dec := xml.NewDecoder(bytes.NewReader(buf))
+	dec.Strict = false
+	var depth int
+	var sensitiveDepth int
+	prevOffset := int64(0)
+	for {
+		tok, err := dec.Token()
+		curOffset := dec.InputOffset()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			// Fall back to namespace-aware regex on truncated/malformed XML.
+			return xmlTagFallbackRe.ReplaceAllStringFunc(s, func(m string) string {
+				sub := xmlTagFallbackRe.FindStringSubmatch(m)
+				if len(sub) != 5 {
+					return m
+				}
+				return "<" + sub[1] + sub[2] + ">" + maskPreserve(sub[3]) + "</" + sub[4] + ">"
+			})
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if sensitiveDepth == 0 && sensitiveXMLElems[strings.ToLower(t.Name.Local)] {
+				sensitiveDepth = depth
+			}
+		case xml.CharData:
+			if sensitiveDepth > 0 && prevOffset >= 0 && curOffset <= int64(len(buf)) && prevOffset < curOffset {
+				maskCharDataBytes(buf[prevOffset:curOffset])
+			}
+		case xml.EndElement:
+			if sensitiveDepth == depth {
+				sensitiveDepth = 0
+			}
+			if depth > 0 {
+				depth--
+			}
+		}
+		prevOffset = curOffset
+	}
+	return string(buf)
 }
 
 func isAllDigits(s string) bool {
@@ -76,12 +161,17 @@ func redactX12Segment(seg string, elemSep byte) string {
 	switch segID {
 	case "N1":
 		maskIdx(1, 3)
-	case "N2", "N3", "N4", "M7":
+	case "N2", "N3", "N4", "M7", "K1":
 		maskAll()
+	case "N9", "REF":
+		maskIdx(1, 2)
+	case "BX":
+		maskIdx(3, 4)
 	case "PER":
 		maskIdx(1, 3, 5, 7)
 	case "F9", "D9":
-		maskIdx(0, 1, 3, 4)
+		// Mask station ID (0), City (1), fields (3, 4), and alternate City (5); preserve State (2) and SPLC (7).
+		maskIdx(0, 1, 3, 4, 5)
 	case "L1":
 		maskIdx(2, 3, 4, 5)
 	case "L3":
@@ -134,18 +224,18 @@ func redactX12(s string) string {
 // while preserving structural length and delimiters for bug reproduction.
 func Payload(raw []byte) string {
 	s := string(raw)
+	const utf8BOM = "\xef\xbb\xbf"
+	bomPrefix := ""
+	if strings.HasPrefix(s, utf8BOM) {
+		bomPrefix = utf8BOM
+		s = s[len(utf8BOM):]
+	}
 	trimmed := strings.TrimSpace(s)
 	if strings.HasPrefix(trimmed, "<") {
-		return xmlTagRe.ReplaceAllStringFunc(s, func(m string) string {
-			sub := xmlTagRe.FindStringSubmatch(m)
-			if len(sub) != 5 {
-				return m
-			}
-			return "<" + sub[1] + sub[2] + ">" + maskPreserve(sub[3]) + "</" + sub[4] + ">"
-		})
+		return bomPrefix + redactXML(s)
 	}
 	if strings.HasPrefix(trimmed, "ISA") {
-		return redactX12(s)
+		return bomPrefix + redactX12(s)
 	}
 	// CLM fixed-width fallback: redact origin city, dest city, and trailing patron/misc columns
 	// while preserving equipment mark/number, sighting code, timestamps, state, SPLC, SCAC, and train symbol.
@@ -177,5 +267,5 @@ func Payload(raw []byte) string {
 		crSuffix := ln[len(lineNoCR):]
 		lines[i] = string(chars) + crSuffix
 	}
-	return strings.Join(lines, "\n")
+	return bomPrefix + strings.Join(lines, "\n")
 }

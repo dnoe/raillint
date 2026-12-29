@@ -73,7 +73,7 @@ func TestInvalidAndNegativeMeasures(t *testing.T) {
   <WagonData>
     <WagonNumberFreight>31804950001` + string(cd1) + `</WagonNumberFreight>
     <WagonWeight>abc</WagonWeight>
-    <WagonLengthDM>-500</WagonLengthDM>
+    <WagonLengthDM>-0.5</WagonLengthDM>
   </WagonData>
 </TrainCompositionMessage>`
 	doc, err := Parse([]byte(xmlIn))
@@ -94,6 +94,53 @@ func TestInvalidAndNegativeMeasures(t *testing.T) {
 	}
 	if invalidCount != 2 || negCount != 2 {
 		t.Fatalf("expected 2 INVALID_NUMERIC_VALUE and 2 NEGATIVE_MEASURE findings, got invalid=%d neg=%d findings=%+v", invalidCount, negCount, doc.Findings)
+	}
+}
+
+func TestPHIFirewallCustomSepAndNamespaces(t *testing.T) {
+	for _, p := range []string{
+		"ISA|00|          |00|          |ZZ|S|ZZ|R|260410|1200|U|00501|000000001|0|P|^~ST|837|0001~",
+		`<fhir:Patient><fhir:name>Jane</fhir:name></fhir:Patient>`,
+		`<TrainCompositionMessage><hl7:patientName>Jane Doe</hl7:patientName></TrainCompositionMessage>`,
+	} {
+		if err := EnforceNonPHI([]byte(p)); !errors.Is(err, ErrPHIProhibited) {
+			t.Errorf("expected ErrPHIProhibited for %q, got %v", p, err)
+		}
+	}
+}
+
+func TestSchemaVersionBareWagonsAndDateTimes(t *testing.T) {
+	cd1, _ := evn.ComputeCheckDigit("31804950001")
+	cd2, _ := evn.ComputeCheckDigit("31804950002")
+	xmlIn := `<?xml version="1.0" encoding="UTF-8"?>
+<TrainCompositionMessage schemaVersion="4.0">
+  <MessageIdentifier version="1.0">MSG-1</MessageIdentifier>
+  <MessageDateTime>2026-04-10T09:00:00</MessageDateTime>
+  <TrainWeight>12.9</TrainWeight>
+  <WagonNumberFreight>31804950001` + string(cd1) + `</WagonNumberFreight>
+  <WagonNumberFreight>31804950002` + string(cd2) + `</WagonNumberFreight>
+</TrainCompositionMessage>`
+	doc, err := Parse([]byte(xmlIn))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if doc.SchemaVersion != "4.0" {
+		t.Fatalf("child version overwrote root schemaVersion: %q", doc.SchemaVersion)
+	}
+	if len(doc.Wagons) != 2 {
+		t.Fatalf("expected 2 bare wagons, got %d: %+v", len(doc.Wagons), doc.Wagons)
+	}
+	hasNaive, hasBadNum := false, false
+	for _, f := range doc.Findings {
+		if f.Code == "NAIVE_DATETIME" {
+			hasNaive = true
+		}
+		if f.Code == "INVALID_NUMERIC_VALUE" {
+			hasBadNum = true
+		}
+	}
+	if !hasNaive || !hasBadNum {
+		t.Fatalf("expected NAIVE_DATETIME and INVALID_NUMERIC_VALUE findings, got %+v", doc.Findings)
 	}
 }
 

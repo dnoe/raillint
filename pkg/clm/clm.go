@@ -32,7 +32,7 @@ var sightingCodes = map[string]SightingInfo{
 	"B": {Code: "B", Name: "Bad order / mechanical defect", Category: "exception"},
 	"C": {Code: "C", Name: "Constructive placement (legacy alias)", Category: "placement"},
 	"D": {Code: "D", Name: "Departure from station", Category: "movement"},
-	"E": {Code: "E", Name: "Empty release / reported empty", Category: "release"},
+	"E": {Code: "E", Name: "Empty movement / reported empty", Category: "movement"},
 	"F": {Code: "F", Name: "Released from bad order / repair complete", Category: "shop"},
 	"G": {Code: "G", Name: "Gate / intermodal arrival", Category: "movement"},
 	"H": {Code: "H", Name: "Hold at yard / rail hold", Category: "hold"},
@@ -146,10 +146,43 @@ func tzOffset(code string) (time.Duration, bool) {
 	}
 }
 
+// nthWeekdayOfMonth returns the day-of-month (1-indexed) of the nth occurrence of wd (n>=1).
+func nthWeekdayOfMonth(year int, month time.Month, wd time.Weekday, n int) int {
+	first := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
+	diff := (int(wd) - int(first.Weekday()) + 7) % 7
+	return 1 + diff + (n-1)*7
+}
+
+// lastWeekdayOfMonth returns the day-of-month of the last occurrence of wd in month.
+func lastWeekdayOfMonth(year int, month time.Month, wd time.Weekday) int {
+	next := time.Date(year, month+1, 1, 0, 0, 0, 0, time.UTC)
+	last := next.AddDate(0, 0, -1)
+	diff := (int(last.Weekday()) - int(wd) + 7) % 7
+	return last.Day() - diff
+}
+
+// isNorthAmericaDST reports whether local wall-clock time t falls in US/Canada prevailing DST.
+// Pure deterministic calculation avoids embedding tzdata in WebAssembly builds.
+func isNorthAmericaDST(t time.Time) bool {
+	y := t.Year()
+	if y < 1987 {
+		return false
+	}
+	var start, end time.Time
+	if y >= 2007 {
+		start = time.Date(y, time.March, nthWeekdayOfMonth(y, time.March, time.Sunday, 2), 2, 0, 0, 0, time.UTC)
+		end = time.Date(y, time.November, nthWeekdayOfMonth(y, time.November, time.Sunday, 1), 2, 0, 0, 0, time.UTC)
+	} else {
+		start = time.Date(y, time.April, nthWeekdayOfMonth(y, time.April, time.Sunday, 1), 2, 0, 0, 0, time.UTC)
+		end = time.Date(y, time.October, lastWeekdayOfMonth(y, time.October, time.Sunday), 2, 0, 0, 0, time.UTC)
+	}
+	wall := time.Date(y, t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC)
+	return !wall.Before(start) && wall.Before(end)
+}
+
 func parseCLMTimestamp(yyMMddHHmm, tzCode string) (time.Time, string, error) {
 	s := strings.TrimSpace(yyMMddHHmm)
 	if len(s) == 10 {
-		// YYMMDDHHMM
 		yy, err := strconv.Atoi(s[0:2])
 		if err != nil {
 			return time.Time{}, "", fmt.Errorf("invalid year %q", s[0:2])
@@ -167,13 +200,20 @@ func parseCLMTimestamp(yyMMddHHmm, tzCode string) (time.Time, string, error) {
 	if err != nil {
 		return time.Time{}, "", fmt.Errorf("invalid CLM date/time %q: %w", yyMMddHHmm, err)
 	}
-	off, ok := tzOffset(tzCode)
+	normTZ := strings.ToUpper(strings.TrimSpace(tzCode))
+	off, ok := tzOffset(normTZ)
 	if !ok {
 		return t.UTC(), "U", fmt.Errorf("unknown timezone code %q", tzCode)
 	}
-	loc := time.FixedZone(tzCode, int(off/time.Second))
+	switch normTZ {
+	case "E", "C", "M", "P", "A":
+		if isNorthAmericaDST(t) {
+			off += time.Hour
+		}
+	}
+	loc := time.FixedZone(normTZ, int(off/time.Second))
 	local := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc)
-	return local.UTC(), strings.ToUpper(strings.TrimSpace(tzCode)), nil
+	return local.UTC(), normTZ, nil
 }
 
 // ValidateReportingMark checks North American 1-4 uppercase letter reporting marks.
@@ -226,15 +266,6 @@ func parseFixedLine(line string, lineNo int, opts ParseOptions) (Record, error) 
 		rec.RawLine = line
 	}
 
-	// Support both:
-	// - Classic B/D fixed-width prefix format:
-	//   [0]=B|D, [1:5]=mark, [5:11]=carNum, [11]=sighting, [12]=L/E, [13:23]=YYMMDDHHMM, [23]=TZ,
-	//   [24:33]=city, [33:35]=state, [35:41]=SPLC(6), [41:45]=SCAC, [45:57]=trainSymbol,
-	//   [57:66]=destCity, [66:68]=destState, [68:74]=destSPLC, [74:80]=rule260/misc
-	// - Generic 80/132-byte layout (no B/D lead byte, starts directly with 4-char mark):
-	//   [0:4]=mark, [4:10]=carNum, [10]=sighting, [11]=L/E, [12:22]=YYMMDDHHMM, [22]=TZ,
-	//   [23:32]=city, [32:34]=state, [34:40]=SPLC(6), [40:44]=SCAC, [44:56]=trainSymbol,
-	//   [56:65]=destCity, [65:67]=destState, [67:73]=destSPLC, [73:80]=rule260/misc
 	off := 0
 	if (prefix == 'B' || prefix == 'D') && len(line) >= 24 && isDigitRange(line, 5, 11) {
 		if prefix == 'B' {
@@ -274,8 +305,15 @@ func parseFixedLine(line string, lineNo int, opts ParseOptions) (Record, error) 
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("non-standard load/empty flag %q (expected L or E)", loadStatus))
 	}
 
-	rawTS := safeSlice(line, off+12, off+22)
-	tzCode := safeSlice(line, off+22, off+23)
+	// Support both 10-digit YYMMDDHHMM and 12-digit YYYYMMDDHHMM fixed-width timestamps.
+	tsShift := 0
+	if len(line) >= off+25 && isDigitRangeExact(line, off+12, off+24) {
+		if _, ok := tzOffset(line[off+24 : off+25]); ok && !isAllDigits(line[off+24:off+25]) {
+			tsShift = 2
+		}
+	}
+	rawTS := safeSlice(line, off+12, off+22+tsShift)
+	tzCode := safeSlice(line, off+22+tsShift, off+23+tsShift)
 	tsUTC, normTZ, err := parseCLMTimestamp(rawTS, tzCode)
 	if err != nil {
 		return Record{}, fmt.Errorf("line %d: %w", lineNo, err)
@@ -294,25 +332,26 @@ func parseFixedLine(line string, lineNo int, opts ParseOptions) (Record, error) 
 	rec.TimeZoneCode = normTZ
 	rec.TimestampUTC = tsUTC.Format(time.RFC3339)
 
-	rec.City = safeSlice(line, off+23, off+32)
-	rec.State = strings.ToUpper(safeSlice(line, off+32, off+34))
-	rec.SPLC = safeSlice(line, off+34, off+40)
+	fo := off + tsShift
+	rec.City = safeSlice(line, fo+23, fo+32)
+	rec.State = strings.ToUpper(safeSlice(line, fo+32, fo+34))
+	rec.SPLC = safeSlice(line, fo+34, fo+40)
 	if rec.SPLC != "" {
 		rec.SPLCValid = ValidateSPLC(rec.SPLC)
 		if !rec.SPLCValid {
 			rec.Warnings = append(rec.Warnings, fmt.Sprintf("invalid SPLC structure %q", rec.SPLC))
 		}
 	}
-	rec.ReportingSCAC = strings.ToUpper(safeSlice(line, off+40, off+44))
-	rec.TrainSymbol = safeSlice(line, off+44, off+56)
-	rec.DestCity = safeSlice(line, off+56, off+65)
-	rec.DestState = strings.ToUpper(safeSlice(line, off+65, off+67))
-	rec.DestSPLC = safeSlice(line, off+67, off+73)
+	rec.ReportingSCAC = strings.ToUpper(safeSlice(line, fo+40, fo+44))
+	rec.TrainSymbol = safeSlice(line, fo+44, fo+56)
+	rec.DestCity = safeSlice(line, fo+56, fo+65)
+	rec.DestState = strings.ToUpper(safeSlice(line, fo+65, fo+67))
+	rec.DestSPLC = safeSlice(line, fo+67, fo+73)
 	if rec.DestSPLC != "" && !ValidateSPLC(rec.DestSPLC) {
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("invalid destination SPLC structure %q", rec.DestSPLC))
 	}
 
-	rule260 := safeSlice(line, off+73, off+79)
+	rule260 := safeSlice(line, fo+73, fo+79)
 	if opts.Lookup != nil {
 		if st, ok := opts.Lookup.SPLC[rec.SPLC]; ok {
 			rec.StationNameBYO = st.Name
@@ -346,7 +385,14 @@ func isDigitRange(s string, start, end int) bool {
 	return isAllDigits(sub)
 }
 
-// Parse parses a multi-line North American CLM batch.
+func isDigitRangeExact(s string, start, end int) bool {
+	if end > len(s) || end <= start {
+		return false
+	}
+	return isAllDigits(s[start:end])
+}
+
+// Parse parses a multi-line North American CLM batch using single-pass byte-slice line scanning.
 func Parse(raw []byte, opts ParseOptions) (BatchResult, error) {
 	if len(raw) > MaxPayloadBytes {
 		return BatchResult{}, ErrOversized
@@ -355,14 +401,23 @@ func Parse(raw []byte, opts ParseOptions) (BatchResult, error) {
 	if len(trimmed) == 0 {
 		return BatchResult{}, ErrEmpty
 	}
-	lines := strings.Split(strings.ReplaceAll(string(trimmed), "\r\n", "\n"), "\n")
 	var res BatchResult
-	for i, ln := range lines {
-		ln = strings.TrimRight(ln, "\r")
-		if strings.TrimSpace(ln) == "" {
+	lineNo := 0
+	for len(trimmed) > 0 {
+		lineNo++
+		var lineBytes []byte
+		if idx := bytes.IndexByte(trimmed, '\n'); idx >= 0 {
+			lineBytes = trimmed[:idx]
+			trimmed = trimmed[idx+1:]
+		} else {
+			lineBytes = trimmed
+			trimmed = nil
+		}
+		lineBytes = bytes.TrimRight(lineBytes, "\r")
+		if len(bytes.TrimSpace(lineBytes)) == 0 {
 			continue
 		}
-		rec, err := parseFixedLine(ln, i+1, opts)
+		rec, err := parseFixedLine(string(lineBytes), lineNo, opts)
 		if err != nil {
 			res.ErrorCount++
 			res.Errors = append(res.Errors, err.Error())

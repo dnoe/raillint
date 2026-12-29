@@ -37,8 +37,8 @@ func TestRedactSingleLineX12AndCustomDelimiters(t *testing.T) {
 		"N3*742 EVERGREEN TERRACE~" +
 		"N4*SPRINGFIELD*IL*62704*US~" +
 		"PER*IC*JANE DOE*TE*3125550199*EM*jane@acme.example~" +
-		"F9*1234*CHICAGO*IL*US*XX*380000~" +
-		"D9*5678*DENVER*CO*US*YY*744300~" +
+		"F9*1234*CHICAGO*IL*US*XX*ALTCTY**380000~" +
+		"D9*5678*DENVER*CO*US*YY*ALTDST**744300~" +
 		"M7*SEAL778899*BOLT4455~" +
 		"L1*1*FREIGHT*2500*125000*500*125500~" +
 		"L3*180000*G*2500*1*125000*500*125500~" +
@@ -103,5 +103,43 @@ func TestRedactCLMDefaultAndGenericLayouts(t *testing.T) {
 	}
 	if !strings.Contains(gOut, "BNSF742108YL2604010800C") || !strings.Contains(gOut, "IL380000") {
 		t.Fatalf("CLM 80-layout corrupted non-PII fields: %s", gOut)
+	}
+}
+
+func TestRedactBOMNamespacesCDATANestedAndX12Refs(t *testing.T) {
+	// UTF-8 BOM + namespaced nested XML + CDATA + ConsignmentOrderNumber/Sender/Recipient
+	xmlIn := "\xef\xbb\xbf<taf:ConsignmentOrderMessage xmlns:taf=\"urn:taf\"><taf:Sender>2180</taf:Sender><taf:Recipient>2187</taf:Recipient><taf:Consignor><taf:Name>Secret GmbH</taf:Name></taf:Consignor><taf:ConsigneeName><![CDATA[Hidden AG]]></taf:ConsigneeName><taf:ConsignmentOrderNumber>ECN-999111</taf:ConsignmentOrderNumber></taf:ConsignmentOrderMessage>"
+	xmlOut := Payload([]byte(xmlIn))
+	if len(xmlOut) != len(xmlIn) {
+		t.Fatalf("BOM XML length mismatch: %d != %d", len(xmlOut), len(xmlIn))
+	}
+	for _, leak := range []string{"Secret", "Hidden", "2180", "2187", "ECN-999111"} {
+		if strings.Contains(xmlOut, leak) {
+			t.Errorf("BOM XML leaked %q in: %s", leak, xmlOut)
+		}
+	}
+	if !strings.Contains(xmlOut, "<![CDATA[XXXXXX XX]]>") {
+		t.Errorf("expected CDATA delimiters preserved with masked inner text: %s", xmlOut)
+	}
+
+	// UTF-8 BOM + X12 with F906 alt city, N9, REF, K1, BX05
+	x12In := "\xef\xbb\xbfISA*00*          *00*          *ZZ*S*ZZ*R*260410*1200*U*00401*000000001*0*P*:~" +
+		"GS*SR*S*R*20260410*1200*1*X*004010~ST*404*0001~" +
+		"BX*00*R*PP*BOL999*BNSF*L*B~" +
+		"F9**CHICAGO*IL***ALTCITY**380000~" +
+		"N9*BM*SECRETREF*FREETEXT~" +
+		"K1*CONFIDENTIAL NOTE~" +
+		"SE*5*0001~GE*1*1~IEA*1*000000001~"
+	x12Out := Payload([]byte(x12In))
+	if len(x12Out) != len(x12In) {
+		t.Fatalf("BOM X12 length mismatch: %d != %d", len(x12Out), len(x12In))
+	}
+	for _, leak := range []string{"CHICAGO", "ALTCITY", "BOL999", "SECRETREF", "FREETEXT", "CONFIDENTIAL"} {
+		if strings.Contains(x12Out, leak) {
+			t.Errorf("BOM X12 leaked %q in: %s", leak, x12Out)
+		}
+	}
+	if !strings.Contains(x12Out, "*IL*") || !strings.Contains(x12Out, "*380000~") {
+		t.Errorf("expected F903 State and F908 SPLC preserved: %s", x12Out)
 	}
 }

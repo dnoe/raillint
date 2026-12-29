@@ -28,6 +28,9 @@ func SynthesizeAck(doc Document, ackType string, now time.Time) (string, error) 
 	if sub == "" {
 		sub = ":"
 	}
+	clean := func(s string) string {
+		return sanitizeAckField(s, es, st, sub)
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
@@ -36,13 +39,29 @@ func SynthesizeAck(doc Document, ackType string, now time.Time) (string, error) 
 	isaDate := now.Format("060102")
 	gsDate := now.Format("20060102")
 	hhmm := now.Format("1504")
-	isaCtrl := fmt.Sprintf("%09s", padTrunc(doc.ISAControlNumber, 9))
-	if strings.TrimSpace(doc.ISAControlNumber) == "" {
+	isaCtrlRaw := clean(doc.ISAControlNumber)
+	isaCtrl := fmt.Sprintf("%09s", padTrunc(isaCtrlRaw, 9))
+	if strings.TrimSpace(isaCtrlRaw) == "" {
 		isaCtrl = "000000001"
 	}
-	gsCtrl := doc.GSControlNumber
-	if gsCtrl == "" {
+	gsCtrl := clean(doc.GSControlNumber)
+	if strings.TrimSpace(gsCtrl) == "" {
 		gsCtrl = "1"
+	}
+
+	isa11 := "U"
+	isa12 := "00401"
+	ver := "004010"
+	if t == "999" {
+		isa12 = "00501"
+		ver = "005010X231A1"
+		isa11 = "^"
+		if isa11 == es || isa11 == st || isa11 == sub {
+			isa11 = "U"
+			if isa11 == es || isa11 == st || isa11 == sub {
+				isa11 = "+"
+			}
+		}
 	}
 
 	var b strings.Builder
@@ -53,14 +72,13 @@ func SynthesizeAck(doc Document, ackType string, now time.Time) (string, error) 
 	}
 
 	writeSeg("ISA", "00", "          ", "00", "          ",
-		padRight(doc.ReceiverQual, 2), padRight(doc.ReceiverID, 15),
-		padRight(doc.SenderQual, 2), padRight(doc.SenderID, 15),
-		isaDate, hhmm, "U", "00401", isaCtrl, "0", "P", sub)
-	ver := "004010"
-	if t == "999" {
-		ver = "005010X231A1"
-	}
-	writeSeg("GS", "FA", nonEmpty(doc.GSReceiverCode, doc.ReceiverID), nonEmpty(doc.GSSenderCode, doc.SenderID), gsDate, hhmm, gsCtrl, "X", ver)
+		padRight(clean(doc.ReceiverQual), 2), padRight(clean(doc.ReceiverID), 15),
+		padRight(clean(doc.SenderQual), 2), padRight(clean(doc.SenderID), 15),
+		isaDate, hhmm, isa11, isa12, isaCtrl, "0", "P", sub)
+	writeSeg("GS", "FA",
+		clean(nonEmpty(doc.GSReceiverCode, doc.ReceiverID)),
+		clean(nonEmpty(doc.GSSenderCode, doc.SenderID)),
+		gsDate, hhmm, gsCtrl, "X", ver)
 
 	stSegCount := 0
 	if t == "999" {
@@ -70,29 +88,47 @@ func SynthesizeAck(doc Document, ackType string, now time.Time) (string, error) 
 	}
 	stSegCount++
 
-	funcID := nonEmpty(doc.FunctionalID, "SR")
+	funcID := clean(nonEmpty(doc.FunctionalID, "SR"))
 	writeSeg("AK1", funcID, gsCtrl)
 	stSegCount++
 
 	accepted := 0
 	for _, ts := range doc.TransactionSets {
-		writeSeg("AK2", ts.SetID, ts.ControlNumber)
+		writeSeg("AK2", clean(ts.SetID), clean(ts.ControlNumber))
 		stSegCount++
-		setHasErr := false
-		for _, f := range doc.Findings {
-			if f.Severity == "error" {
-				setHasErr = true
-				if t == "999" {
-					writeSeg("IK3", nonEmpty(f.Segment, "ST"), fmt.Sprintf("%d", maxInt(1, f.Position)), "", "8")
-					stSegCount++
-					writeSeg("IK4", "1", "", "I12", truncStr(f.Message, 48))
-					stSegCount++
-				} else {
-					writeSeg("AK3", nonEmpty(f.Segment, "ST"), fmt.Sprintf("%d", maxInt(1, f.Position)), "", "8")
-					stSegCount++
-					writeSeg("AK4", "1", "", "7", truncStr(f.Message, 48))
-					stSegCount++
+
+		findings := ts.Findings
+		if len(findings) == 0 && len(doc.TransactionSets) == 1 {
+			// Backward-compatible fallback for caller-constructed single-set Documents with unscoped Findings.
+			for _, f := range doc.Findings {
+				if f.SetControl == "" {
+					findings = append(findings, f)
 				}
+			}
+		}
+
+		setHasErr := false
+		for _, f := range findings {
+			if f.Severity != "error" {
+				continue
+			}
+			setHasErr = true
+			pos := f.RelativePos
+			if pos <= 0 {
+				pos = f.Position
+			}
+			msg := truncStr(clean(f.Message), 48)
+			segName := clean(nonEmpty(f.Segment, "ST"))
+			if t == "999" {
+				writeSeg("IK3", segName, fmt.Sprintf("%d", maxInt(1, pos)), "", "8")
+				stSegCount++
+				writeSeg("IK4", "1", "", "I12", msg)
+				stSegCount++
+			} else {
+				writeSeg("AK3", segName, fmt.Sprintf("%d", maxInt(1, pos)), "", "8")
+				stSegCount++
+				writeSeg("AK4", "1", "", "7", msg)
+				stSegCount++
 			}
 		}
 		if setHasErr {
@@ -149,8 +185,28 @@ func nonEmpty(a, b string) string {
 	return strings.TrimSpace(b)
 }
 
+func sanitizeAckField(s, es, st, sub string) string {
+	repl := []string{"\r", " ", "\n", " "}
+	if es != "" {
+		repl = append(repl, es, " ")
+	}
+	if st != "" {
+		repl = append(repl, st, " ")
+	}
+	if sub != "" {
+		repl = append(repl, sub, " ")
+	}
+	// Also strip default X12 delimiters if caller didn't match them.
+	if es != "*" && st != "*" && sub != "*" {
+		repl = append(repl, "*", " ")
+	}
+	if es != "~" && st != "~" && sub != "~" {
+		repl = append(repl, "~", " ")
+	}
+	return strings.NewReplacer(repl...).Replace(s)
+}
+
 func truncStr(s string, n int) string {
-	s = strings.NewReplacer("*", " ", "~", " ", "\r", " ", "\n", " ").Replace(s)
 	if len(s) > n {
 		return s[:n]
 	}

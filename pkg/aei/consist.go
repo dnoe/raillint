@@ -19,7 +19,7 @@ type ConsistUnit struct {
 	Axles       int64  `json:"axles"`
 	Side        string `json:"side,omitempty"`
 	LengthDM    int64  `json:"length_dm,omitempty"`
-	TagStatus   string `json:"tag_status,omitempty"` // READ, MISSING, BAD_TAG
+	TagStatus   string `json:"tag_status,omitempty"` // READ, MISSING, NO_TAG, BAD_TAG
 	RawHex      string `json:"raw_hex,omitempty"`
 }
 
@@ -51,13 +51,19 @@ func ParseConsist(raw []byte) (ConsistReport, error) {
 	seenEquip := make(map[string]bool)
 	seq := 0
 	hasSum := false
+	hasReportedAxles := false
+	hasReportedCars := false
+	var delim byte // 0 = auto/whitespace, ',' or '|'
 
 	for _, ln := range strings.Split(text, "\n") {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {
 			continue
 		}
-		fields := splitConsistFields(ln)
+		if delim == 0 && len(rep.Units) == 0 && rep.SiteID == "" {
+			delim = detectConsistDelim(ln)
+		}
+		fields := splitConsistFields(ln, delim)
 		if len(fields) == 0 {
 			continue
 		}
@@ -74,7 +80,13 @@ func ParseConsist(raw []byte) (ConsistReport, error) {
 				rep.Direction = fields[3]
 			}
 			if len(fields) > 4 {
-				rep.SpeedDMPH = parseTenthsInt(fields[4])
+				spd, ok := parseTenthsInt(fields[4])
+				if !ok {
+					rep.Findings = append(rep.Findings, fmt.Sprintf("INVALID_SPEED: %q", fields[4]))
+					rep.OK = false
+				} else {
+					rep.SpeedDMPH = spd
+				}
 			}
 			if len(fields) > 5 {
 				rep.Track = fields[5]
@@ -116,7 +128,20 @@ func ParseConsist(raw []byte) (ConsistReport, error) {
 					u.LengthDM = v
 				}
 			}
-			if u.TagStatus == "MISSING" || u.TagStatus == "NO_TAG" || u.EquipmentID == "" || strings.Contains(u.EquipmentID, "UNKNOWN") {
+			if u.RawHex != "" {
+				decoded, dErr := DecodeHex(u.RawHex)
+				if dErr != nil || !decoded.ChecksumValid {
+					rep.Findings = append(rep.Findings, fmt.Sprintf("INVALID_RAW_TAG: unit %d (%s)", u.Sequence, u.Type))
+					rep.OK = false
+				} else if u.EquipmentID != "" && decoded.EquipmentID != u.EquipmentID {
+					rep.Findings = append(rep.Findings, fmt.Sprintf("RAW_TAG_EQUIP_MISMATCH: unit %d reported=%s tag=%s", u.Sequence, u.EquipmentID, decoded.EquipmentID))
+					rep.OK = false
+				}
+			}
+			if u.TagStatus == "BAD_TAG" {
+				rep.Findings = append(rep.Findings, fmt.Sprintf("BAD_TAG_READ: unit %d (%s)", u.Sequence, u.Type))
+				rep.OK = false
+			} else if u.TagStatus == "MISSING" || u.TagStatus == "NO_TAG" || u.EquipmentID == "" || strings.Contains(u.EquipmentID, "UNKNOWN") {
 				rep.Findings = append(rep.Findings, fmt.Sprintf("MISSING_TAG_READ: unit %d (%s)", u.Sequence, u.Type))
 				rep.OK = false
 			} else if seenEquip[u.EquipmentID] {
@@ -138,25 +163,34 @@ func ParseConsist(raw []byte) (ConsistReport, error) {
 			for _, f := range fields[1:] {
 				up := strings.ToUpper(f)
 				if strings.HasPrefix(up, "AXLES=") {
-					rep.ReportedAxles, _ = strconv.ParseInt(strings.TrimPrefix(up, "AXLES="), 10, 64)
+					if v, err := strconv.ParseInt(strings.TrimPrefix(up, "AXLES="), 10, 64); err == nil {
+						rep.ReportedAxles = v
+						hasReportedAxles = true
+					}
 				} else if strings.HasPrefix(up, "CARS=") {
-					rep.ReportedCars, _ = strconv.ParseInt(strings.TrimPrefix(up, "CARS="), 10, 64)
+					if v, err := strconv.ParseInt(strings.TrimPrefix(up, "CARS="), 10, 64); err == nil {
+						rep.ReportedCars = v
+						hasReportedCars = true
+					}
 				} else if isDigits(up) {
-					if rep.ReportedAxles == 0 {
-						rep.ReportedAxles, _ = strconv.ParseInt(up, 10, 64)
-					} else if rep.ReportedCars == 0 {
-						rep.ReportedCars, _ = strconv.ParseInt(up, 10, 64)
+					v, _ := strconv.ParseInt(up, 10, 64)
+					if !hasReportedAxles {
+						rep.ReportedAxles = v
+						hasReportedAxles = true
+					} else if !hasReportedCars {
+						rep.ReportedCars = v
+						hasReportedCars = true
 					}
 				}
 			}
 		}
 	}
 
-	if hasSum && rep.ReportedAxles > 0 && rep.ReportedAxles != rep.ComputedAxles {
+	if hasSum && hasReportedAxles && rep.ReportedAxles != rep.ComputedAxles {
 		rep.Findings = append(rep.Findings, fmt.Sprintf("AXLE_COUNT_MISMATCH: reported=%d computed=%d", rep.ReportedAxles, rep.ComputedAxles))
 		rep.OK = false
 	}
-	if hasSum && rep.ReportedCars > 0 && rep.ReportedCars != rep.ComputedCars {
+	if hasSum && hasReportedCars && rep.ReportedCars != rep.ComputedCars {
 		rep.Findings = append(rep.Findings, fmt.Sprintf("CAR_COUNT_MISMATCH: reported=%d computed=%d", rep.ReportedCars, rep.ComputedCars))
 		rep.OK = false
 	}
@@ -167,19 +201,28 @@ func ParseConsist(raw []byte) (ConsistReport, error) {
 	return rep, nil
 }
 
-func splitConsistFields(line string) []string {
-	if strings.Contains(line, ",") {
-		parts := strings.Split(line, ",")
-		out := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if s := strings.TrimSpace(p); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
+func detectConsistDelim(headerLine string) byte {
+	// Only treat comma/pipe as the consist delimiter if the header uses it between tokens
+	// (e.g. "AEM,SITE01,..." rather than a space-separated line with a comma inside a note).
+	if strings.Contains(headerLine, ",") && !strings.Contains(headerLine, " ") {
+		return ','
 	}
-	if strings.Contains(line, "|") {
-		parts := strings.Split(line, "|")
+	if strings.Contains(headerLine, "|") && !strings.Contains(headerLine, " ") {
+		return '|'
+	}
+	// Support ", " or " | " CSV/pipe headers when multiple delimiters appear.
+	if strings.Count(headerLine, ",") >= 2 {
+		return ','
+	}
+	if strings.Count(headerLine, "|") >= 2 {
+		return '|'
+	}
+	return ' '
+}
+
+func splitConsistFields(line string, delim byte) []string {
+	if delim == ',' || delim == '|' {
+		parts := strings.Split(line, string(delim))
 		out := make([]string, 0, len(parts))
 		for _, p := range parts {
 			if s := strings.TrimSpace(p); s != "" {
@@ -199,24 +242,67 @@ func splitEquipID(s string) (string, string) {
 	return s[:i], s[i:]
 }
 
-func parseTenthsInt(s string) int64 {
+func parseTenthsInt(s string) (int64, bool) {
 	s = strings.TrimSpace(s)
-	if idx := strings.IndexByte(s, '.'); idx >= 0 {
-		whole, err1 := strconv.ParseInt(s[:idx], 10, 64)
-		fracStr := s[idx+1:]
-		if len(fracStr) == 0 {
-			fracStr = "0"
-		}
-		frac, err2 := strconv.ParseInt(fracStr[:1], 10, 64)
-		if err1 == nil && err2 == nil {
-			if whole < 0 {
-				return whole*10 - frac
-			}
-			return whole*10 + frac
-		}
+	if s == "" {
+		return 0, false
 	}
-	v, _ := strconv.ParseInt(s, 10, 64)
-	return v * 10
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, false
+	}
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		wholeStr := s[:idx]
+		fracStr := s[idx+1:]
+		if wholeStr == "" && fracStr == "" {
+			return 0, false
+		}
+		var whole int64
+		if wholeStr != "" {
+			if !isDigits(wholeStr) {
+				return 0, false
+			}
+			w, err := strconv.ParseInt(wholeStr, 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			whole = w
+		}
+		var frac int64
+		if fracStr != "" {
+			if !isDigits(fracStr) {
+				return 0, false
+			}
+			f, err := strconv.ParseInt(fracStr[:1], 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			frac = f
+		}
+		val := whole*10 + frac
+		if neg {
+			val = -val
+		}
+		return val, true
+	}
+	if !isDigits(s) {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	val := v * 10
+	if neg {
+		val = -val
+	}
+	return val, true
 }
 
 func isDigits(s string) bool {
