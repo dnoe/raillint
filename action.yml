@@ -1,5 +1,8 @@
 name: raillint
 description: Validate CLM, AAR S-918 AEI, UIC EVN, Rail X12, and EU Telematics TSI XML in CI
+branding:
+  icon: check-circle
+  color: green
 runs:
   using: composite
   steps:
